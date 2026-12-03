@@ -21,13 +21,17 @@
 
    Containers it serves
      Each container sets VIRTUAL_HOST (one or more names, comma separated) and VIRTUAL_PORT.
-     Optional, per container: HTTPS_METHOD (redirect | noredirect | nohttps), CERT_NAME, HSTS,
-     SSL_POLICY, ACME_HTTP_CHALLENGE_LOCATION.
-     Optional, on duranc_dockergen: DEFAULT_HOST, HTTP_PORT, HTTPS_PORT, ENABLE_IPV6, ENABLE_HTTP2,
-     ERROR_LOG_LEVEL, TRUST_DOWNSTREAM_PROXY, ENABLE_HTTP_ON_MISSING_CERT, NON_GET_REDIRECT.
+     Optional, per container: HTTPS_METHOD (redirect | noredirect | nohttp | nohttps), CERT_NAME, HSTS,
+     SSL_POLICY, ACME_HTTP_CHALLENGE_LOCATION, VIRTUAL_PROTO (http | https), NETWORK_ACCESS (internal).
+     Basic auth: a file /etc/nginx/htpasswd/<host> protects that host.
+     Optional, on duranc_dockergen: DEFAULT_HOST, HTTP_PORT, HTTPS_PORT, ENABLE_IPV6 (false),
+     ENABLE_HTTP2 (true), ERROR_LOG_LEVEL (crit), TRUST_DOWNSTREAM_PROXY (false - true only behind a
+     load balancer), ENABLE_HTTP_ON_MISSING_CERT (true), NON_GET_REDIRECT (301).
 
    STQC rules (the product is STQC-certified: every change is scanned and read by an evaluator)
-     - The logs never record a query string: tokens travel in URLs (?token=, ?app_token=).
+     - The logs never record a query string: tokens travel in URLs (?token=, ?app_token=). The
+       access log drops it; the error log is at "crit", because nginx's error lines print the
+       whole request line and nothing can strip it.
      - Exactly one Strict-Transport-Security header, on HTTPS only. No Server header anywhere.
      - TLS: Mozilla-Modern or Mozilla-Intermediate only (forward-secret AEAD suites).
      - Every server sends CSP / X-Content-Type-Options / X-Frame-Options when the app sent none.
@@ -60,11 +64,11 @@
 {{- $_ := set $config "http_port" ($globals.Env.HTTP_PORT | default "80") }}
 {{- $_ := set $config "https_port" ($globals.Env.HTTPS_PORT | default "443") }}
 {{- $_ := set $config "default_host" $globals.Env.DEFAULT_HOST }}
-{{- $_ := set $config "enable_ipv6" ($globals.Env.ENABLE_IPV6 | default "true" | parseBool) }}
+{{- $_ := set $config "enable_ipv6" ($globals.Env.ENABLE_IPV6 | default "false" | parseBool) }}
 {{- $_ := set $config "prefer_ipv6_network" ($globals.Env.PREFER_IPV6_NETWORK | default "false" | parseBool) }}
 {{- $_ := set $config "enable_http2" ($globals.Env.ENABLE_HTTP2 | default "true" | parseBool) }}
-{{- $_ := set $config "error_log_level" ($globals.Env.ERROR_LOG_LEVEL | default "error") }}
-{{- $_ := set $config "trust_downstream_proxy" ($globals.Env.TRUST_DOWNSTREAM_PROXY | default "true" | parseBool) }}
+{{- $_ := set $config "error_log_level" ($globals.Env.ERROR_LOG_LEVEL | default "crit") }}
+{{- $_ := set $config "trust_downstream_proxy" ($globals.Env.TRUST_DOWNSTREAM_PROXY | default "false" | parseBool) }}
 {{- $_ := set $config "trust_default_cert" ($globals.Env.TRUST_DEFAULT_CERT | default "true" | parseBool) }}
 {{- $_ := set $config "enable_http_on_missing_cert" ($globals.Env.ENABLE_HTTP_ON_MISSING_CERT | default "true" | parseBool) }}
 {{- $_ := set $config "https_method" ($globals.Env.HTTPS_METHOD | default "redirect") }}
@@ -143,10 +147,11 @@
 {{- /* ===================================== http context ===================================== */}}
 
 {{- /* ----- Security header fallbacks: empty when the app already sent the header (nginx skips an empty
-           add_header), so they cover what nginx answers itself - redirects, errors, the 503 page. ----- */}}
-map $upstream_http_content_security_policy $dv_csp_fallback {
-    ''      "default-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'";
-    default "";
+           add_header). The locked-down CSP goes only on redirects and errors (3xx-5xx): an app page that sets no
+           CSP of its own (the streamer's configuration pages) must not be blanked by it. ----- */}}
+map "$upstream_http_content_security_policy:$status" $dv_csp_fallback {
+    "~^:[345][0-9][0-9]$" "default-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'";
+    default               "";
 }
 map $upstream_http_x_content_type_options $dv_xcto_fallback {
     ''      "nosniff";
@@ -195,8 +200,9 @@ gzip_proxied any;
 gzip_types text/plain text/css text/xml text/javascript application/javascript application/json application/xml application/xml+rss application/manifest+json image/svg+xml font/ttf font/otf application/vnd.ms-fontobject;
 
 {{- /* ----- Logging: the access log records the path and the Referer WITHOUT their query strings (viewer and
-           app tokens travel in URLs, and docker logs keep every line). The error log stays at "error":
-           nginx's warn lines print the whole request line, query included, and nothing can strip it. ----- */}}
+           app tokens travel in URLs, and docker logs keep every line). The error log is at "crit": nginx's
+           error lines (app down, timed out) print the whole request line, query included, and nothing can
+           strip it - a failing app still shows as 502 / 504 in the access log. ----- */}}
 map $request_uri $dv_request_path {
     "~^(?<dv_path>[^?]*)" $dv_path;
     default               "-";
@@ -230,30 +236,34 @@ reset_timedout_connection on;
 client_body_timeout 120s;
 
 {{- /* ===================== Virtual hosts: collected from VIRTUAL_HOST / VIRTUAL_PORT ===================== */}}
-{{- range $hostname, $containers := groupByMulti $globals.containers "Env.VIRTUAL_HOST" "," }}
-    {{- $hostname = trim $hostname }}
-    {{- if not $hostname }}
+{{- $hosts := dict }}
+{{- range $name, $containers := groupByMulti $globals.containers "Env.VIRTUAL_HOST" "," }}
+    {{- $name = trim $name }}
+    {{- /* a regexp name (~...) cannot be an upstream name; not used by the VMS - skipped, never a broken render */}}
+    {{- if or (not $name) (hasPrefix "~" $name) }}
         {{- continue }}
     {{- end }}
+    {{- $_ := set $hosts $name (concat (get $hosts $name | default (list)) $containers) }}
+{{- end }}
+{{- range $hostname, $containers := $hosts }}
     {{- $cert := groupByKeys $containers "Env.CERT_NAME" | first | default "" }}
     {{- if and (not $cert) (exists (printf "/etc/nginx/certs/%s.crt" $hostname)) }}
         {{- $cert = $hostname }}
-    {{- end }}
-    {{- if and (not $cert) (gt ($hostname | sprigSplit "." | len) 2) }}
-        {{- $parent := ($hostname | sprigSplitn "." 2)._1 }}
-        {{- if exists (printf "/etc/nginx/certs/%s.crt" $parent) }}
-            {{- $cert = $parent }}
-        {{- end }}
     {{- end }}
     {{- if and (not $cert) $globals.config.trust_default_cert $globals.config.default_cert_ok }}
         {{- $cert = "default" }}
     {{- end }}
     {{- $cert_ok := and (ne $cert "") (exists (printf "/etc/nginx/certs/%s.crt" $cert)) (exists (printf "/etc/nginx/certs/%s.key" $cert)) }}
     {{- $https_method := groupByKeys $containers "Env.HTTPS_METHOD" | first | default $globals.config.https_method }}
-    {{- if and (eq $https_method "redirect") (not $cert_ok) $globals.config.enable_http_on_missing_cert }}
+    {{- if and (has $https_method (list "redirect" "nohttp")) (not $cert_ok) $globals.config.enable_http_on_missing_cert }}
         {{- $https_method = "noredirect" }}
     {{- end }}
     {{- $acme := groupByKeys $containers "Env.ACME_HTTP_CHALLENGE_LOCATION" | first | default $globals.config.acme_http_challenge }}
+    {{- /* "legacy": acme-companion writes the challenge location into vhost.d itself; else a boolean */}}
+    {{- $acme_on := false }}
+    {{- if ne $acme "legacy" }}
+        {{- $acme_on = parseBool $acme }}
+    {{- end }}
     {{- $_ := set $globals.vhosts $hostname (dict
         "containers" $containers
         "ports" (groupByWithDefault $containers "Env.VIRTUAL_PORT" "default")
@@ -262,7 +272,9 @@ client_body_timeout 120s;
         "https_method" $https_method
         "hsts" (groupByKeys $containers "Env.HSTS" | first | default $globals.config.hsts | trim)
         "ssl_policy" (groupByKeys $containers "Env.SSL_POLICY" | first | default "")
-        "acme" (or (eq $acme "legacy") (and (ne $acme "legacy") (parseBool $acme)))
+        "acme" $acme_on
+        "proto" (groupByKeys $containers "Env.VIRTUAL_PROTO" | first | default "http" | trim)
+        "network_access" (groupByKeys $containers "Env.NETWORK_ACCESS" | first | default "external")
         "default" (eq $globals.config.default_host $hostname)) }}
 {{- end }}
 
@@ -307,6 +319,8 @@ server {
     }
     {{- end }}
     location ^~ /.well-known/acme-challenge/ {
+        auth_basic off;
+        allow all;
         root /usr/share/nginx/html;
         try_files $uri =404;
     }
@@ -358,6 +372,8 @@ server {
     add_header X-Frame-Options $dv_xfo_fallback always;
         {{- if $vhost.acme }}
     location ^~ /.well-known/acme-challenge/ {
+        auth_basic off;
+        allow all;
         root /usr/share/nginx/html;
         try_files $uri =404;
     }
@@ -411,9 +427,13 @@ server {
             {{- if (exists (printf "/etc/nginx/certs/%s.chain.pem" $vhost.cert)) }}
     ssl_trusted_certificate /etc/nginx/certs/{{ $vhost.cert }}.chain.pem;
             {{- end }}
-    proxy_cookie_path / "/; Secure";
-            {{- if and (eq $vhost.https_method "redirect") (ne $vhost.hsts "off") }}
+            {{- if has $vhost.https_method (list "redirect" "nohttp") }}
+    proxy_cookie_flags ~ secure;
+                {{- /* no HSTS on the default (self-signed) certificate: a host whose own certificate has not
+                       arrived yet must not be pinned to HTTPS for a year */}}
+                {{- if and (ne $vhost.hsts "off") (ne $vhost.cert "default") }}
     add_header Strict-Transport-Security "{{ $vhost.hsts }}" always;
+                {{- end }}
             {{- end }}
         {{- else }}
     ssl_reject_handshake on;
@@ -422,6 +442,8 @@ server {
 
     {{- if and $vhost.acme (eq $vhost.https_method "noredirect") }}
     location ^~ /.well-known/acme-challenge/ {
+        auth_basic off;
+        allow all;
         root /usr/share/nginx/html;
         try_files $uri =404;
     }
@@ -435,9 +457,10 @@ server {
     include /etc/nginx/vhost.d/default;
     {{- end }}
 
-    {{- /* proxying, tuned for the VMS:
-           - uploads (recorder / gateway clips, event media) stream straight to the app: no request buffering,
-             no size limit (client_max_body_size 0 is set in the image), a 16k in-memory body buffer;
+    {{- /* proxying, tuned for the VMS (tuning at server level, so a vhost.d location include may override it):
+           - uploads (recorder / gateway clips, event media, browser uploads) stream straight to the app: no
+             request buffering, no size limit; the 256k body buffer also sizes the HTTP/2 upload window
+             (16k held a browser's upload to ~64 KB per round trip);
            - 16k header buffer for large response headers (cookies); proxy_buffers must stay larger than
              2 x proxy_buffer_size + one buffer, or nginx refuses the config;
            - responses are not buffered: live video over WebSocket, socket.io, recordings and exports stream
@@ -446,14 +469,31 @@ server {
            - connect timeout 15 s: a stopped app shows the "back in a moment" page quickly;
              300 s to send/read: long exports, big downloads, slow clients;
            - the real client address and scheme go to the app (audit trail, secure cookies). */}}
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_buffer_size 16k;
+    proxy_buffers 8 16k;
+    client_max_body_size 0;
+    client_body_buffer_size 256k;
+    proxy_connect_timeout 15s;
+    proxy_send_timeout 300s;
+    proxy_read_timeout 300s;
+    send_timeout 300s;
     location / {
-        proxy_pass http://{{ $hostname }};
-        proxy_http_version 1.1;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        proxy_buffer_size 16k;
-        proxy_buffers 8 16k;
-        client_body_buffer_size 16k;
+        proxy_pass {{ $vhost.proto }}://{{ $hostname }};
+        {{- if eq $vhost.network_access "internal" }}
+        allow 127.0.0.0/8;
+        allow 10.0.0.0/8;
+        allow 172.16.0.0/12;
+        allow 192.168.0.0/16;
+        allow fc00::/7;
+        deny all;
+        {{- end }}
+        {{- if (exists (printf "/etc/nginx/htpasswd/%s" $hostname)) }}
+        auth_basic "Restricted {{ $hostname }}";
+        auth_basic_user_file /etc/nginx/htpasswd/{{ $hostname }};
+        {{- end }}
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $dv_upstream_connection;
         proxy_set_header Host $host;
@@ -463,10 +503,6 @@ server {
         proxy_set_header X-Forwarded-Ssl $proxy_x_forwarded_ssl;
         proxy_set_header X-Forwarded-Port $proxy_x_forwarded_port;
         proxy_set_header Proxy "";
-        proxy_connect_timeout 15s;
-        proxy_send_timeout 300s;
-        proxy_read_timeout 300s;
-        send_timeout 300s;
         {{- if (exists (printf "/etc/nginx/vhost.d/%s_location" $hostname)) }}
         include /etc/nginx/vhost.d/{{ $hostname }}_location;
         {{- else if (exists "/etc/nginx/vhost.d/default_location") }}
