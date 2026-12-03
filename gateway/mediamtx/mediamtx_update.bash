@@ -49,6 +49,8 @@ else
         [[ "$REMOTE_BINARY_SHA256" =~ ^[0-9a-f]{64}$ ]] || { rm -f "$TMP_BINARY"; fail "could not read the mediamtx SHA-256 ($SHA256_BINARY_URL)"; }
     done
     chmod +x "$TMP_BINARY"
+    # run it before it replaces the working one (review 3 Dec 2026)
+    TMP_OUT="$("$TMP_BINARY" --version 2>&1)" || { rm -f "$TMP_BINARY"; fail "downloaded mediamtx does not run: $(echo "$TMP_OUT" | head -3) - binary not replaced"; }
     mv -f "$TMP_BINARY" "$BINARY_PATH"
 fi
 VERSION_OUT="$("$BINARY_PATH" --version 2>&1)" || fail "$BINARY_PATH does not run: $(echo "$VERSION_OUT" | head -3)"
