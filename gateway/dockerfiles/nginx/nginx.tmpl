@@ -105,9 +105,12 @@ map $scheme $proxy_x_forwarded_ssl {
 
 gzip_types text/plain text/css application/javascript application/json application/x-javascript text/xml application/xml application/xml+rss text/javascript;
 
+# STQC 3 Dec 2026: the access log never records a query string (tokens) - path and Referer without it
+map $request_uri $duranc_request_path { "~^(?<duranc_rp>[^?]*)" $duranc_rp; default "-"; }
+map $http_referer $duranc_referer { "~^(?<duranc_ref>[^?]*)" $duranc_ref; default "-"; }
 log_format vhost '$host $remote_addr - $remote_user [$time_local] '
-                 '"$request" $status $body_bytes_sent '
-                 '"$http_referer" "$http_user_agent"';
+                 '"$request_method $duranc_request_path $server_protocol" $status $body_bytes_sent '
+                 '"$duranc_referer" "$http_user_agent"';
 
 access_log off;
 

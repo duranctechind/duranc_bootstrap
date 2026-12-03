@@ -304,15 +304,18 @@ gzip_proxied any;
 gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript;
 
 {{- $logEscape := $globals.config.log_format_escape | default "default" | printf "escape=%s" }}
-{{- $logFormat := `[$time_local] $host - $remote_addr - $remote_user "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"  "$upstream_addr" "$http_x_forwarded_for" rt=$request_time up_rt=$upstream_response_time length=$request_length` }}
+{{- $logFormat := `[$time_local] $host - $remote_addr - $remote_user "$request_method $duranc_request_path $server_protocol" $status $body_bytes_sent "$duranc_referer" "$http_user_agent"  "$upstream_addr" "$http_x_forwarded_for" rt=$request_time up_rt=$upstream_response_time length=$request_length` }}
 
+# STQC 3 Dec 2026: the access log never records a query string (tokens) - path and Referer without it
+map $request_uri $duranc_request_path { "~^(?<duranc_rp>[^?]*)" $duranc_rp; default "-"; }
+map $http_referer $duranc_referer { "~^(?<duranc_ref>[^?]*)" $duranc_ref; default "-"; }
 log_format vhost {{ $logEscape }} '{{ $logFormat }}';
 access_log /dev/stdout vhost;
 error_log  /dev/stderr {{ $globals.Env.ERROR_LOG_LEVEL | default "warn" }};
 
 {{- if $globals.config.enable_json_logs }}
     {{- $logEscape = $globals.config.log_format_escape | default "json" | printf "escape=%s" }}
-    {{- $logFormat = $globals.config.log_format | default `{"time_local":"$time_iso8601","client_ip":"$http_x_forwarded_for","remote_addr":"$remote_addr","request":"$request","status":"$status","body_bytes_sent":"$body_bytes_sent","request_time":"$request_time","upstream_response_time":"$upstream_response_time","upstream_addr":"$upstream_addr","http_referrer":"$http_referer","http_user_agent":"$http_user_agent","request_id":"$request_id"}` }}
+    {{- $logFormat = $globals.config.log_format | default `{"time_local":"$time_iso8601","client_ip":"$http_x_forwarded_for","remote_addr":"$remote_addr","request":"$request_method $duranc_request_path $server_protocol","status":"$status","body_bytes_sent":"$body_bytes_sent","request_time":"$request_time","upstream_response_time":"$upstream_response_time","upstream_addr":"$upstream_addr","http_referrer":"$duranc_referer","http_user_agent":"$http_user_agent","request_id":"$request_id"}` }}
 {{- end }}
 
 {{- $httpContextSslPolicy := $globals.config.ssl_policy }}

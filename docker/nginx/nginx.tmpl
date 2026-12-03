@@ -1,405 +1,477 @@
-{{ $CurrentContainer := where $ "ID" .Docker.CurrentContainerID | first }}
+{{- /*
+   ==================================================================================================
+   Duranc VMS reverse proxy - nginx.tmpl (docker-gen template)
+   ==================================================================================================
+   What it does
+     duranc_dockergen renders this file into /etc/nginx/conf.d/default.conf whenever a container
+     starts or stops, then sends duranc_nginx SIGHUP: a graceful reload, open connections are kept.
+     The rendered file sits inside the http block of the duranc_nginx image's nginx.conf, which
+     already sets sendfile, tcp_nodelay, client keepalive, open_file_cache, server_tokens off,
+     the real-IP rules and client_max_body_size - none of those are repeated here.
 
-{{ $external_http_port := coalesce $.Env.HTTP_PORT "80" }}
-{{ $external_https_port := coalesce $.Env.HTTPS_PORT "443" }}
+   Where it lives
+     On a server: /app/output/nginx/nginx.tmpl (bind-mounted into duranc_dockergen). Image updates
+     never touch it. To change it: back the file up, edit it, test the render (below), then
+     docker restart duranc_dockergen.
+     New servers download it from duranc_bootstrap: docker/nginx/nginx.tmpl.
 
-{{ define "upstream" }}
-	{{ if .Address }}
-		{{/* If we got the containers from swarm and this container's port is published to host, use host IP:PORT */}}
-		{{ if and .Container.Node.ID .Address.HostPort }}
-			# {{ .Container.Node.Name }}/{{ .Container.Name }}
-			server {{ .Container.Node.Address.IP }}:{{ .Address.HostPort }};
-		{{/* If there is no swarm node or the port is not published on host, use container's IP:PORT */}}
-		{{ else if .Network }}
-			# {{ .Container.Name }}
-			server {{ .Network.IP }}:{{ .Address.Port }};
-		{{ end }}
-	{{ else if .Network }}
-		# {{ .Container.Name }}
-		{{ if .Network.IP }}
-			server {{ .Network.IP }} down;
-		{{ else }}
-			server 127.0.0.1 down;
-		{{ end }}
-	{{ end }}
+   Test a change before it goes live
+     docker exec duranc_dockergen docker-gen /path/new.tmpl /tmp/out.conf   (renders once, no reload)
+     then nginx -t against a copy of nginx.conf that includes /tmp/out.conf.
 
-{{ end }}
+   Containers it serves
+     Each container sets VIRTUAL_HOST (one or more names, comma separated) and VIRTUAL_PORT.
+     Optional, per container: HTTPS_METHOD (redirect | noredirect | nohttps), CERT_NAME, HSTS,
+     SSL_POLICY, ACME_HTTP_CHALLENGE_LOCATION.
+     Optional, on duranc_dockergen: DEFAULT_HOST, HTTP_PORT, HTTPS_PORT, ENABLE_IPV6, ENABLE_HTTP2,
+     ERROR_LOG_LEVEL, TRUST_DOWNSTREAM_PROXY, ENABLE_HTTP_ON_MISSING_CERT, NON_GET_REDIRECT.
 
-{{ define "ssl_policy" }}
-	{{ if eq .ssl_policy "Mozilla-Modern" }}
-		ssl_protocols TLSv1.3;
-		{{/* nginx currently lacks ability to choose ciphers in TLS 1.3 in configuration, see https://trac.nginx.org/nginx/ticket/1529 /*}}
-		{{/* a possible workaround can be modify /etc/ssl/openssl.cnf to change it globally (see https://trac.nginx.org/nginx/ticket/1529#comment:12 ) /*}}
-		{{/* explicitly set ngnix default value in order to allow single servers to override the global http value */}}
-		ssl_ciphers HIGH:!aNULL:!MD5;
-		ssl_prefer_server_ciphers off;
-	{{ else if eq .ssl_policy "Mozilla-Intermediate" }}
-		ssl_protocols TLSv1.2 TLSv1.3;
-		ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384';
-		ssl_prefer_server_ciphers off;
-	{{ else if eq .ssl_policy "Mozilla-Old" }}
-		ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;
-		ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:DHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:DHE-RSA-AES128-SHA256:DHE-RSA-AES256-SHA256:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA256:AES256-SHA256:AES128-SHA:AES256-SHA:DES-CBC3-SHA';
-		ssl_prefer_server_ciphers on;
-	{{ else if eq .ssl_policy "AWS-TLS-1-2-2017-01" }}
-		ssl_protocols TLSv1.2 TLSv1.3;
-		ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384:AES128-GCM-SHA256:AES128-SHA256:AES256-GCM-SHA384:AES256-SHA256';
-		ssl_prefer_server_ciphers on;
-	{{ else if eq .ssl_policy "AWS-TLS-1-1-2017-01" }}
-		ssl_protocols TLSv1.1 TLSv1.2 TLSv1.3;
-		ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA:ECDHE-ECDSA-AES256-SHA:AES128-GCM-SHA256:AES128-SHA256:AES128-SHA:AES256-GCM-SHA384:AES256-SHA256:AES256-SHA';
-		ssl_prefer_server_ciphers on;
-	{{ else if eq .ssl_policy "AWS-2016-08" }}
-		ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;
-		ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA:ECDHE-ECDSA-AES256-SHA:AES128-GCM-SHA256:AES128-SHA256:AES128-SHA:AES256-GCM-SHA384:AES256-SHA256:AES256-SHA';
-		ssl_prefer_server_ciphers on;
-	{{ else if eq .ssl_policy "AWS-2015-05" }}
-		ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;
-		ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA:ECDHE-ECDSA-AES256-SHA:AES128-GCM-SHA256:AES128-SHA256:AES128-SHA:AES256-GCM-SHA384:AES256-SHA256:AES256-SHA:DES-CBC3-SHA';
-		ssl_prefer_server_ciphers on;
-	{{ else if eq .ssl_policy "AWS-2015-03" }}
-		ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;
-		ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:DHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA:ECDHE-ECDSA-AES256-SHA:AES128-GCM-SHA256:AES128-SHA256:AES128-SHA:AES256-GCM-SHA384:AES256-SHA256:AES256-SHA:DHE-DSS-AES128-SHA:DES-CBC3-SHA';
-		ssl_prefer_server_ciphers on;
-	{{ else if eq .ssl_policy "AWS-2015-02" }}
-		ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;
-		ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:DHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA:ECDHE-ECDSA-AES256-SHA:AES128-GCM-SHA256:AES128-SHA256:AES128-SHA:AES256-GCM-SHA384:AES256-SHA256:AES256-SHA:DHE-DSS-AES128-SHA';
-		ssl_prefer_server_ciphers on;
-	{{ end }}
-{{ end }}
+   STQC rules (the product is STQC-certified: every change is scanned and read by an evaluator)
+     - The logs never record a query string: tokens travel in URLs (?token=, ?app_token=).
+     - Exactly one Strict-Transport-Security header, on HTTPS only. No Server header anywhere.
+     - TLS: Mozilla-Modern or Mozilla-Intermediate only (forward-secret AEAD suites).
+     - Every server sends CSP / X-Content-Type-Options / X-Frame-Options when the app sent none.
+     - Template comments only (the form this block uses): they never reach the rendered config.
 
-# If we receive X-Forwarded-Proto, pass it through; otherwise, pass along the
-# scheme used to connect to this server
+   History
+     3 Dec 2026  Rewritten from the nginx-proxy template: unused features removed; logs without
+                 query strings; TLS without CBC / non-forward-secret suites; security headers and
+                 no Server header on every server; upstream keep-alive actually used.
+   ==================================================================================================
+*/}}
+
+{{- /* ----- Globals: the containers docker-gen sees, and duranc_dockergen's own environment ----- */}}
+{{- $globals := dict }}
+{{- $_ := set $globals "containers" $ }}
+{{- $_ := set $globals "Env" $.Env }}
+{{- $_ := set $globals "Docker" $.Docker }}
+{{- $_ := set $globals "CurrentContainer" (where $globals.containers "ID" $globals.Docker.CurrentContainerID | first) }}
+{{- $_ := set $globals "vhosts" (dict) }}
+{{- $_ := set $globals "networks" (dict) }}
+{{- if $globals.CurrentContainer }}
+    {{- range sortObjectsByKeysAsc $globals.CurrentContainer.Networks "Name" }}
+        {{- $_ := set $globals.networks .Name . }}
+    {{- end }}
+{{- end }}
+
+{{- /* ----- Settings (environment of duranc_dockergen; the value after `default` applies when unset) ----- */}}
+{{- $config := dict }}
+{{- $_ := set $config "default_cert_ok" (and (exists "/etc/nginx/certs/default.crt") (exists "/etc/nginx/certs/default.key")) }}
+{{- $_ := set $config "http_port" ($globals.Env.HTTP_PORT | default "80") }}
+{{- $_ := set $config "https_port" ($globals.Env.HTTPS_PORT | default "443") }}
+{{- $_ := set $config "default_host" $globals.Env.DEFAULT_HOST }}
+{{- $_ := set $config "enable_ipv6" ($globals.Env.ENABLE_IPV6 | default "true" | parseBool) }}
+{{- $_ := set $config "prefer_ipv6_network" ($globals.Env.PREFER_IPV6_NETWORK | default "false" | parseBool) }}
+{{- $_ := set $config "enable_http2" ($globals.Env.ENABLE_HTTP2 | default "true" | parseBool) }}
+{{- $_ := set $config "error_log_level" ($globals.Env.ERROR_LOG_LEVEL | default "error") }}
+{{- $_ := set $config "trust_downstream_proxy" ($globals.Env.TRUST_DOWNSTREAM_PROXY | default "true" | parseBool) }}
+{{- $_ := set $config "trust_default_cert" ($globals.Env.TRUST_DEFAULT_CERT | default "true" | parseBool) }}
+{{- $_ := set $config "enable_http_on_missing_cert" ($globals.Env.ENABLE_HTTP_ON_MISSING_CERT | default "true" | parseBool) }}
+{{- $_ := set $config "https_method" ($globals.Env.HTTPS_METHOD | default "redirect") }}
+{{- $_ := set $config "hsts" ($globals.Env.HSTS | default "max-age=31536000; includeSubDomains") }}
+{{- $_ := set $config "ssl_policy" ($globals.Env.SSL_POLICY | default "Mozilla-Intermediate") }}
+{{- $_ := set $config "acme_http_challenge" ($globals.Env.ACME_HTTP_CHALLENGE_LOCATION | default "true") }}
+{{- $_ := set $config "non_get_redirect" ($globals.Env.NON_GET_REDIRECT | default "301") }}
+{{- $_ := set $globals "config" $config }}
+
+{{- /* ----- Helper: the address nginx reaches a container at (a network it shares with this proxy) ----- */}}
+{{- define "container_ip" }}
+    {{- $ipv4 := "" }}
+    {{- $ipv6 := "" }}
+    {{- range sortObjectsByKeysAsc $.container.Networks "Name" }}
+        {{- if eq .Name "ingress" }}
+            {{- continue }}
+        {{- end }}
+        {{- if eq .Name "host" }}
+            {{- if (index $.globals.networks "host") }}
+                {{- $ipv4 = "127.0.0.1" }}
+                {{- continue }}
+            {{- end }}
+            {{- range sortObjectsByKeysAsc $.globals.CurrentContainer.Networks "Name" }}
+                {{- if and .Gateway (not .Internal) }}
+                    {{- $ipv4 = .Gateway }}
+                    {{- break }}
+                {{- end }}
+            {{- end }}
+            {{- if $ipv4 }}
+                {{- continue }}
+            {{- end }}
+        {{- end }}
+        {{- if and (not (index $.globals.networks .Name)) (not $.globals.networks.host) }}
+            {{- continue }}
+        {{- end }}
+        {{- if or $ipv4 $ipv6 }}
+            {{- continue }}
+        {{- end }}
+        {{- if .IP }}
+            {{- $ipv4 = .IP }}
+        {{- end }}
+        {{- if .GlobalIPv6Address }}
+            {{- $ipv6 = .GlobalIPv6Address }}
+        {{- end }}
+    {{- end }}
+    {{- if and $ipv6 $.globals.config.prefer_ipv6_network }}
+        {{- $_ := set $ "ip" (printf "[%s]" $ipv6) }}
+    {{- else if $ipv4 }}
+        {{- $_ := set $ "ip" $ipv4 }}
+    {{- else if $ipv6 }}
+        {{- $_ := set $ "ip" (printf "[%s]" $ipv6) }}
+    {{- end }}
+{{- end }}
+
+{{- /* ----- Helper: the port a container listens on (VIRTUAL_PORT, else its only exposed port, else 80) ----- */}}
+{{- define "container_port" }}
+    {{- $default_port := when (eq (len $.container.Addresses) 1) (first $.container.Addresses).Port "80" }}
+    {{- $_ := set $ "port" (eq $.port "default" | ternary $default_port $.port) }}
+{{- end }}
+
+{{- /* ----- Helper: TLS protocols and ciphers. Only two policies exist on purpose:
+           Mozilla-Modern = TLS 1.3 only; Mozilla-Intermediate = TLS 1.2 + 1.3 with forward-secret AEAD suites.
+           Any other name emits nothing, so the server keeps the http-level policy. ----- */}}
+{{- define "ssl_policy" }}
+    {{- if eq .ssl_policy "Mozilla-Modern" }}
+    ssl_protocols TLSv1.3;
+    ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256;
+    ssl_prefer_server_ciphers off;
+    {{- else if eq .ssl_policy "Mozilla-Intermediate" }}
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305';
+    ssl_prefer_server_ciphers off;
+    {{- end }}
+{{- end }}
+
+{{- /* ===================================== http context ===================================== */}}
+
+{{- /* ----- Security header fallbacks: empty when the app already sent the header (nginx skips an empty
+           add_header), so they cover what nginx answers itself - redirects, errors, the 503 page. ----- */}}
+map $upstream_http_content_security_policy $dv_csp_fallback {
+    ''      "default-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'";
+    default "";
+}
+map $upstream_http_x_content_type_options $dv_xcto_fallback {
+    ''      "nosniff";
+    default "";
+}
+map $upstream_http_x_frame_options $dv_xfo_fallback {
+    ''      "SAMEORIGIN";
+    default "";
+}
+
+{{- /* ----- Forwarded headers for the apps: the client's X-Forwarded-Proto / -Port are kept only when
+           TRUST_DOWNSTREAM_PROXY is on (a load balancer in front); otherwise nginx's own values. ----- */}}
 map $http_x_forwarded_proto $proxy_x_forwarded_proto {
-  default $http_x_forwarded_proto;
-  ''      $scheme;
+    default {{ if $globals.config.trust_downstream_proxy }}$http_x_forwarded_proto{{ else }}$scheme{{ end }};
+    ''      $scheme;
 }
-
-# If we receive X-Forwarded-Port, pass it through; otherwise, pass along the
-# server port the client connected to
 map $http_x_forwarded_port $proxy_x_forwarded_port {
-  default $http_x_forwarded_port;
-  ''      $server_port;
+    default {{ if $globals.config.trust_downstream_proxy }}$http_x_forwarded_port{{ else }}$server_port{{ end }};
+    ''      $server_port;
+}
+map $proxy_x_forwarded_proto $proxy_x_forwarded_ssl {
+    default off;
+    https   on;
 }
 
-# If we receive Upgrade, set Connection to "upgrade"; otherwise, delete any
-# Connection header that may have been passed to this server
-map $http_upgrade $proxy_connection {
-  default upgrade;
-  '' close;
+{{- /* ----- Connection header to the apps: "upgrade" for WebSockets, empty otherwise - an empty header
+           keeps the upstream keep-alive pool in use (a "close" there opened a new TCP connection per request). ----- */}}
+map $http_upgrade $dv_upstream_connection {
+    default upgrade;
+    ''      '';
 }
 
-# Apply fix for very long server names
+{{- /* ----- General: long host names; no Server header from any server block; DH parameters if present ----- */}}
 server_names_hash_bucket_size 128;
-
-# Default dhparam
-{{ if (exists "/etc/nginx/dhparam/dhparam.pem") }}
+more_clear_headers Server;
+{{- if (exists "/etc/nginx/dhparam/dhparam.pem") }}
 ssl_dhparam /etc/nginx/dhparam/dhparam.pem;
-{{ end }}
+{{- end }}
 
-# Set appropriate X-Forwarded-Ssl header
-map $scheme $proxy_x_forwarded_ssl {
-  default off;
-  https on;
+{{- /* ----- Compression for text responses (images, video and woff fonts are already compressed) ----- */}}
+gzip on;
+gzip_vary on;
+gzip_comp_level 5;
+gzip_min_length 1024;
+gzip_proxied any;
+gzip_types text/plain text/css text/xml text/javascript application/javascript application/json application/xml application/xml+rss application/manifest+json image/svg+xml font/ttf font/otf application/vnd.ms-fontobject;
+
+{{- /* ----- Logging: the access log records the path and the Referer WITHOUT their query strings (viewer and
+           app tokens travel in URLs, and docker logs keep every line). The error log stays at "error":
+           nginx's warn lines print the whole request line, query included, and nothing can strip it. ----- */}}
+map $request_uri $dv_request_path {
+    "~^(?<dv_path>[^?]*)" $dv_path;
+    default               "-";
 }
+map $http_referer $dv_referer {
+    ''                    "-";
+    "~^(?<dv_ref>[^?]*)"  $dv_ref;
+    default               "-";
+}
+log_format vhost '[$time_local] $host - $remote_addr - $remote_user "$request_method $dv_request_path $server_protocol" $status $body_bytes_sent "$dv_referer" "$http_user_agent" "$upstream_addr" "$http_x_forwarded_for" rt=$request_time up_rt=$upstream_response_time length=$request_length';
+access_log /dev/stdout vhost;
+error_log /dev/stderr {{ $globals.config.error_log_level }};
 
-gzip_types text/plain text/css application/javascript application/json application/x-javascript text/xml application/xml application/xml+rss text/javascript;
+{{- /* ----- TLS for every HTTPS server: the policy (only Modern or Intermediate), shared session cache
+           (repeat visitors skip the full handshake), no session tickets, fast key-exchange curves. ----- */}}
+{{- $httpSslPolicy := $globals.config.ssl_policy }}
+{{- if not (has $httpSslPolicy (list "Mozilla-Modern" "Mozilla-Intermediate")) }}
+    {{- $httpSslPolicy = "Mozilla-Intermediate" }}
+{{- end }}
+{{- template "ssl_policy" (dict "ssl_policy" $httpSslPolicy) }}
+ssl_ecdh_curve X25519:prime256v1:secp384r1;
+ssl_session_cache shared:SSL:50m;
+ssl_session_timeout 1d;
+ssl_session_tickets off;
+ssl_buffer_size 8k;
 
-log_format vhost '$host $remote_addr - $remote_user [$time_local] '
-                 '"$request" $status $body_bytes_sent '
-                 '"$http_referer" "$http_user_agent"';
+{{- /* ----- Clients: free the memory of a connection that timed out at once (many live-view and gateway
+           connections); 120 s allowed between two chunks of an upload body - clip uploads from gateways on
+           lossy links pause longer than nginx's default 60 s. ----- */}}
+reset_timedout_connection on;
+client_body_timeout 120s;
 
-access_log off;
+{{- /* ===================== Virtual hosts: collected from VIRTUAL_HOST / VIRTUAL_PORT ===================== */}}
+{{- range $hostname, $containers := groupByMulti $globals.containers "Env.VIRTUAL_HOST" "," }}
+    {{- $hostname = trim $hostname }}
+    {{- if not $hostname }}
+        {{- continue }}
+    {{- end }}
+    {{- $cert := groupByKeys $containers "Env.CERT_NAME" | first | default "" }}
+    {{- if and (not $cert) (exists (printf "/etc/nginx/certs/%s.crt" $hostname)) }}
+        {{- $cert = $hostname }}
+    {{- end }}
+    {{- if and (not $cert) (gt ($hostname | sprigSplit "." | len) 2) }}
+        {{- $parent := ($hostname | sprigSplitn "." 2)._1 }}
+        {{- if exists (printf "/etc/nginx/certs/%s.crt" $parent) }}
+            {{- $cert = $parent }}
+        {{- end }}
+    {{- end }}
+    {{- if and (not $cert) $globals.config.trust_default_cert $globals.config.default_cert_ok }}
+        {{- $cert = "default" }}
+    {{- end }}
+    {{- $cert_ok := and (ne $cert "") (exists (printf "/etc/nginx/certs/%s.crt" $cert)) (exists (printf "/etc/nginx/certs/%s.key" $cert)) }}
+    {{- $https_method := groupByKeys $containers "Env.HTTPS_METHOD" | first | default $globals.config.https_method }}
+    {{- if and (eq $https_method "redirect") (not $cert_ok) $globals.config.enable_http_on_missing_cert }}
+        {{- $https_method = "noredirect" }}
+    {{- end }}
+    {{- $acme := groupByKeys $containers "Env.ACME_HTTP_CHALLENGE_LOCATION" | first | default $globals.config.acme_http_challenge }}
+    {{- $_ := set $globals.vhosts $hostname (dict
+        "containers" $containers
+        "ports" (groupByWithDefault $containers "Env.VIRTUAL_PORT" "default")
+        "cert" $cert
+        "cert_ok" $cert_ok
+        "https_method" $https_method
+        "hsts" (groupByKeys $containers "Env.HSTS" | first | default $globals.config.hsts | trim)
+        "ssl_policy" (groupByKeys $containers "Env.SSL_POLICY" | first | default "")
+        "acme" (or (eq $acme "legacy") (and (ne $acme "legacy") (parseBool $acme)))
+        "default" (eq $globals.config.default_host $hostname)) }}
+{{- end }}
 
-{{/* Get the SSL_POLICY defined by this container, falling back to "Mozilla-Intermediate" */}}
-{{ $ssl_policy := or ($.Env.SSL_POLICY) "Mozilla-Intermediate" }}
-{{ template "ssl_policy" (dict "ssl_policy" $ssl_policy) }}
-
-{{ if $.Env.RESOLVERS }}
-resolver {{ $.Env.RESOLVERS }};
-{{ else }}
-resolver 8.8.8.8;
-{{ end }}
-
-{{ if (exists "/etc/nginx/proxy.conf") }}
-include /etc/nginx/proxy.conf;
-{{ else }}
-# HTTP 1.1 support
-proxy_http_version 1.1;
-proxy_buffering off;
-proxy_set_header Host $http_host;
-proxy_set_header Upgrade $http_upgrade;
-proxy_set_header Connection $proxy_connection;
-proxy_set_header X-Real-IP $remote_addr;
-proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-proxy_set_header X-Forwarded-Proto $proxy_x_forwarded_proto;
-proxy_set_header X-Forwarded-Ssl $proxy_x_forwarded_ssl;
-proxy_set_header X-Forwarded-Port $proxy_x_forwarded_port;
-
-# Mitigate httpoxy attack (see README for details)
-proxy_set_header Proxy "";
-{{ end }}
-
-{{ $access_log := (or (and (not $.Env.DISABLE_ACCESS_LOGS) "access_log /var/log/nginx/access.log vhost;") "") }}
-
-{{ $enable_ipv6 := eq (or ($.Env.ENABLE_IPV6) "") "true" }}
+{{- /* ===================== Fallback server: a Host no container claims, and bare-IP scans =====================
+       Answers 503 with no app content (TLS is refused on 443 when there is no default certificate). Not emitted
+       when DEFAULT_HOST names a host that serves both ports. */}}
+{{- $default_http := false }}
+{{- $default_https := false }}
+{{- range $vhost := $globals.vhosts }}
+    {{- $default_http = or $default_http (and $vhost.default (ne $vhost.https_method "nohttp")) }}
+    {{- $default_https = or $default_https (and $vhost.default (ne $vhost.https_method "nohttps")) }}
+{{- end }}
+{{- if or (not $default_http) (not $default_https) }}
 server {
-	server_name _; # This is just an invalid value which will never trigger on a real hostname.
-	listen {{ $external_http_port }};
-	{{ if $enable_ipv6 }}
-	listen [::]:{{ $external_http_port }};
-	{{ end }}
-	{{ $access_log }}
-	return 503;
+    server_name _;
+    {{- if not $default_http }}
+    listen {{ $globals.config.http_port }};
+        {{- if $globals.config.enable_ipv6 }}
+    listen [::]:{{ $globals.config.http_port }};
+        {{- end }}
+    {{- end }}
+    {{- if not $default_https }}
+    listen {{ $globals.config.https_port }} ssl;
+        {{- if $globals.config.enable_ipv6 }}
+    listen [::]:{{ $globals.config.https_port }} ssl;
+        {{- end }}
+        {{- if $globals.config.default_cert_ok }}
+    ssl_certificate /etc/nginx/certs/default.crt;
+    ssl_certificate_key /etc/nginx/certs/default.key;
+        {{- else }}
+    ssl_reject_handshake on;
+        {{- end }}
+    {{- end }}
+    add_header Content-Security-Policy $dv_csp_fallback always;
+    add_header X-Content-Type-Options $dv_xcto_fallback always;
+    add_header X-Frame-Options $dv_xfo_fallback always;
+    {{- if (exists "/usr/share/nginx/html/errors/50x.html") }}
+    error_page 500 502 503 504 /50x.html;
+    location = /50x.html {
+        root /usr/share/nginx/html/errors;
+        internal;
+    }
+    {{- end }}
+    location ^~ /.well-known/acme-challenge/ {
+        root /usr/share/nginx/html;
+        try_files $uri =404;
+    }
+    location / {
+        return 503;
+    }
+}
+{{- end }}
+
+{{- /* ===================== Per host: the upstream, the port-80 redirect, the main server ===================== */}}
+{{- range $hostname, $vhost := $globals.vhosts }}
+    {{- $default_server := when $vhost.default "default_server" "" }}
+
+    {{- /* ----- Upstream: the containers serving this host. keepalive_timeout stays below Node's own
+               5 s idle timeout, so nginx never reuses a connection the app has already closed (a 502). ----- */}}
+upstream {{ $hostname }} {
+    {{- $servers := 0 }}
+    {{- range $port, $containers := $vhost.ports }}
+        {{- range $container := $containers }}
+            {{- $args := dict "globals" $globals "container" $container }}
+            {{- template "container_ip" $args }}
+            {{- $ip := $args.ip }}
+            {{- $args = dict "container" $container "port" $port }}
+            {{- template "container_port" $args }}
+            {{- if $ip }}
+                {{- $servers = add1 $servers }}
+    server {{ $ip }}:{{ $args.port }};
+            {{- end }}
+        {{- end }}
+    {{- end }}
+    {{- if lt $servers 1 }}
+    server 127.0.0.1 down;
+    {{- end }}
+    keepalive 64;
+    keepalive_requests 1000;
+    keepalive_timeout 4s;
 }
 
-{{ if (and (exists "/etc/nginx/certs/default.crt") (exists "/etc/nginx/certs/default.key")) }}
+    {{- /* ----- Port 80 for HTTPS_METHOD=redirect: ACME challenge, then 301 to https (non-GET: NON_GET_REDIRECT) ----- */}}
+    {{- if eq $vhost.https_method "redirect" }}
 server {
-	server_name _; # This is just an invalid value which will never trigger on a real hostname.
-	listen {{ $external_https_port }} ssl http2;
-	{{ if $enable_ipv6 }}
-	listen [::]:{{ $external_https_port }} ssl http2;
-	{{ end }}
-	{{ $access_log }}
-	return 503;
-
-	ssl_session_cache shared:SSL:50m;
-	ssl_session_tickets off;
-	ssl_certificate /etc/nginx/certs/default.crt;
-	ssl_certificate_key /etc/nginx/certs/default.key;
+    server_name {{ $hostname }};
+    listen {{ $globals.config.http_port }} {{ $default_server }};
+        {{- if $globals.config.enable_ipv6 }}
+    listen [::]:{{ $globals.config.http_port }} {{ $default_server }};
+        {{- end }}
+    add_header Content-Security-Policy $dv_csp_fallback always;
+    add_header X-Content-Type-Options $dv_xcto_fallback always;
+    add_header X-Frame-Options $dv_xfo_fallback always;
+        {{- if $vhost.acme }}
+    location ^~ /.well-known/acme-challenge/ {
+        root /usr/share/nginx/html;
+        try_files $uri =404;
+    }
+        {{- end }}
+    location / {
+        {{- $target := "https://$host$request_uri" }}
+        {{- if ne $globals.config.https_port "443" }}
+            {{- $target = printf "https://$host:%s$request_uri" $globals.config.https_port }}
+        {{- end }}
+        if ($request_method !~ ^(GET|HEAD)$) {
+            return {{ $globals.config.non_get_redirect }} {{ $target }};
+        }
+        return 301 {{ $target }};
+    }
 }
-{{ end }}
+    {{- end }}
 
-{{ range $host, $containers := groupByMulti $ "Env.VIRTUAL_HOST" "," }}
-
-{{ $host := trim $host }}
-{{ $is_regexp := hasPrefix "~" $host }}
-{{ $upstream_name := when $is_regexp (sha1 $host) $host }}
-
-# {{ $host }}
-upstream {{ $upstream_name }} {
-
-{{ range $container := $containers }}
-	{{ $addrLen := len $container.Addresses }}
-
-	{{ range $knownNetwork := $CurrentContainer.Networks }}
-		{{ range $containerNetwork := $container.Networks }}
-			{{ if (and (ne $containerNetwork.Name "ingress") (or (eq $knownNetwork.Name $containerNetwork.Name) (eq $knownNetwork.Name "host"))) }}
-				## Can be connected with "{{ $containerNetwork.Name }}" network
-
-				{{/* If only 1 port exposed, use that */}}
-				{{ if eq $addrLen 1 }}
-					{{ $address := index $container.Addresses 0 }}
-					{{ template "upstream" (dict "Container" $container "Address" $address "Network" $containerNetwork) }}
-				{{/* If more than one port exposed, use the one matching VIRTUAL_PORT env var, falling back to standard web port 80 */}}
-				{{ else }}
-					{{ $port := coalesce $container.Env.VIRTUAL_PORT "80" }}
-					{{ $address := where $container.Addresses "Port" $port | first }}
-					{{ template "upstream" (dict "Container" $container "Address" $address "Network" $containerNetwork) }}
-				{{ end }}
-			{{ else }}
-				# Cannot connect to network of this container
-				server 127.0.0.1 down;
-			{{ end }}
-		{{ end }}
-	{{ end }}
-{{ end }}
-}
-
-{{ $default_host := or ($.Env.DEFAULT_HOST) "" }}
-{{ $default_server := index (dict $host "" $default_host "default_server") $host }}
-
-{{/* Get the VIRTUAL_PROTO defined by containers w/ the same vhost, falling back to "http" */}}
-{{ $proto := trim (or (first (groupByKeys $containers "Env.VIRTUAL_PROTO")) "http") }}
-
-{{/* Get the NETWORK_ACCESS defined by containers w/ the same vhost, falling back to "external" */}}
-{{ $network_tag := or (first (groupByKeys $containers "Env.NETWORK_ACCESS")) "external" }}
-
-{{/* Get the HTTPS_METHOD defined by containers w/ the same vhost, falling back to "redirect" */}}
-{{ $https_method := or (first (groupByKeys $containers "Env.HTTPS_METHOD")) (or $.Env.HTTPS_METHOD "redirect") }}
-
-{{/* Get the SSL_POLICY defined by containers w/ the same vhost, falling back to empty string (use default) */}}
-{{ $ssl_policy := or (first (groupByKeys $containers "Env.SSL_POLICY")) "" }}
-
-{{/* Get the HSTS defined by containers w/ the same vhost, falling back to "max-age=31536000" */}}
-{{ $hsts := or (first (groupByKeys $containers "Env.HSTS")) (or $.Env.HSTS "max-age=31536000") }}
-
-{{/* Get the VIRTUAL_ROOT By containers w/ use fastcgi root */}}
-{{ $vhost_root := or (first (groupByKeys $containers "Env.VIRTUAL_ROOT")) "/var/www/public" }}
-
-
-{{/* Get the first cert name defined by containers w/ the same vhost */}}
-{{ $certName := (first (groupByKeys $containers "Env.CERT_NAME")) }}
-
-{{/* Get the best matching cert  by name for the vhost. */}}
-{{ $vhostCert := (closest (dir "/etc/nginx/certs") (printf "%s.crt" $host))}}
-
-{{/* vhostCert is actually a filename so remove any suffixes since they are added later */}}
-{{ $vhostCert := trimSuffix ".crt" $vhostCert }}
-{{ $vhostCert := trimSuffix ".key" $vhostCert }}
-
-{{/* Use the cert specified on the container or fallback to the best vhost match */}}
-{{ $cert := (coalesce $certName $vhostCert) }}
-
-{{ $is_https := (and (ne $https_method "nohttps") (ne $cert "") (exists (printf "/etc/nginx/certs/%s.crt" $cert)) (exists (printf "/etc/nginx/certs/%s.key" $cert))) }}
-
-{{ if $is_https }}
-
-{{ if eq $https_method "redirect" }}
+    {{- /* ----- Main server: https (redirect / noredirect) and/or http (noredirect / nohttps) ----- */}}
 server {
-	server_name {{ $host }};
-	listen {{ $external_http_port }} {{ $default_server }};
-	{{ if $enable_ipv6 }}
-	listen [::]:{{ $external_http_port }} {{ $default_server }};
-	{{ end }}
-	{{ $access_log }}
-	
-	# Do not HTTPS redirect Let'sEncrypt ACME challenge
-	location /.well-known/acme-challenge/ {
-		auth_basic off;
-		allow all;
-		root /usr/share/nginx/html;
-		try_files $uri =404;
-		break;
-	}
-	
-	location / {
-		return 301 https://$host$request_uri;
-	}
+    server_name {{ $hostname }};
+    {{- if or (eq $vhost.https_method "noredirect") (eq $vhost.https_method "nohttps") }}
+    listen {{ $globals.config.http_port }} {{ $default_server }};
+        {{- if $globals.config.enable_ipv6 }}
+    listen [::]:{{ $globals.config.http_port }} {{ $default_server }};
+        {{- end }}
+    {{- end }}
+    {{- if ne $vhost.https_method "nohttps" }}
+    listen {{ $globals.config.https_port }} ssl {{ $default_server }};
+        {{- if $globals.config.enable_ipv6 }}
+    listen [::]:{{ $globals.config.https_port }} ssl {{ $default_server }};
+        {{- end }}
+    {{- end }}
+    {{- if $globals.config.enable_http2 }}
+    http2 on;
+    {{- end }}
+
+    {{- /* the app's own HSTS is never passed on: one header, from here, on HTTPS only */}}
+    proxy_hide_header Strict-Transport-Security;
+    add_header Content-Security-Policy $dv_csp_fallback always;
+    add_header X-Content-Type-Options $dv_xcto_fallback always;
+    add_header X-Frame-Options $dv_xfo_fallback always;
+
+    {{- if ne $vhost.https_method "nohttps" }}
+        {{- if $vhost.cert_ok }}
+            {{- template "ssl_policy" (dict "ssl_policy" $vhost.ssl_policy) }}
+    ssl_certificate /etc/nginx/certs/{{ $vhost.cert }}.crt;
+    ssl_certificate_key /etc/nginx/certs/{{ $vhost.cert }}.key;
+            {{- if (exists (printf "/etc/nginx/certs/%s.dhparam.pem" $vhost.cert)) }}
+    ssl_dhparam /etc/nginx/certs/{{ $vhost.cert }}.dhparam.pem;
+            {{- end }}
+            {{- if (exists (printf "/etc/nginx/certs/%s.chain.pem" $vhost.cert)) }}
+    ssl_trusted_certificate /etc/nginx/certs/{{ $vhost.cert }}.chain.pem;
+            {{- end }}
+    proxy_cookie_path / "/; Secure";
+            {{- if and (eq $vhost.https_method "redirect") (ne $vhost.hsts "off") }}
+    add_header Strict-Transport-Security "{{ $vhost.hsts }}" always;
+            {{- end }}
+        {{- else }}
+    ssl_reject_handshake on;
+        {{- end }}
+    {{- end }}
+
+    {{- if and $vhost.acme (eq $vhost.https_method "noredirect") }}
+    location ^~ /.well-known/acme-challenge/ {
+        root /usr/share/nginx/html;
+        try_files $uri =404;
+    }
+    {{- end }}
+
+    {{- /* per-host extras: /etc/nginx/vhost.d/<host> (server level) and <host>_location (inside location /),
+           else the shared vhost.d/default and default_location (the "back in a moment" page) */}}
+    {{- if (exists (printf "/etc/nginx/vhost.d/%s" $hostname)) }}
+    include /etc/nginx/vhost.d/{{ $hostname }};
+    {{- else if (exists "/etc/nginx/vhost.d/default") }}
+    include /etc/nginx/vhost.d/default;
+    {{- end }}
+
+    {{- /* proxying, tuned for the VMS:
+           - uploads (recorder / gateway clips, event media) stream straight to the app: no request buffering,
+             no size limit (client_max_body_size 0 is set in the image), a 16k in-memory body buffer;
+           - 16k header buffer for large response headers (cookies); proxy_buffers must stay larger than
+             2 x proxy_buffer_size + one buffer, or nginx refuses the config;
+           - responses are not buffered: live video over WebSocket, socket.io, recordings and exports stream
+             through as the app sends them (byte ranges pass through untouched);
+           - WebSocket upgrade; otherwise keep-alive to the app (no TCP handshake per API call);
+           - connect timeout 15 s: a stopped app shows the "back in a moment" page quickly;
+             300 s to send/read: long exports, big downloads, slow clients;
+           - the real client address and scheme go to the app (audit trail, secure cookies). */}}
+    location / {
+        proxy_pass http://{{ $hostname }};
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_buffer_size 16k;
+        proxy_buffers 8 16k;
+        client_body_buffer_size 16k;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $dv_upstream_connection;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $proxy_x_forwarded_proto;
+        proxy_set_header X-Forwarded-Ssl $proxy_x_forwarded_ssl;
+        proxy_set_header X-Forwarded-Port $proxy_x_forwarded_port;
+        proxy_set_header Proxy "";
+        proxy_connect_timeout 15s;
+        proxy_send_timeout 300s;
+        proxy_read_timeout 300s;
+        send_timeout 300s;
+        {{- if (exists (printf "/etc/nginx/vhost.d/%s_location" $hostname)) }}
+        include /etc/nginx/vhost.d/{{ $hostname }}_location;
+        {{- else if (exists "/etc/nginx/vhost.d/default_location") }}
+        include /etc/nginx/vhost.d/default_location;
+        {{- end }}
+    }
 }
-{{ end }}
-
-server {
-	server_name {{ $host }};
-	listen {{ $external_https_port }} ssl http2 {{ $default_server }};
-	{{ if $enable_ipv6 }}
-	listen [::]:{{ $external_https_port }} ssl http2 {{ $default_server }};
-	{{ end }}
-	{{ $access_log }}
-
-	{{ if eq $network_tag "internal" }}
-	# Only allow traffic from internal clients
-	include /etc/nginx/network_internal.conf;
-	{{ end }}
-
-	{{ template "ssl_policy" (dict "ssl_policy" $ssl_policy) }}
-
-	ssl_session_timeout 5m;
-	ssl_session_cache shared:SSL:50m;
-	ssl_session_tickets off;
-	add_header Access-Control-Allow-Origin *;
-
-	ssl_certificate /etc/nginx/certs/{{ (printf "%s.crt" $cert) }};
-	ssl_certificate_key /etc/nginx/certs/{{ (printf "%s.key" $cert) }};
-
-	{{ if (exists (printf "/etc/nginx/certs/%s.dhparam.pem" $cert)) }}
-	ssl_dhparam {{ printf "/etc/nginx/certs/%s.dhparam.pem" $cert }};
-	{{ end }}
-
-	{{ if (exists (printf "/etc/nginx/certs/%s.chain.pem" $cert)) }}
-	ssl_stapling on;
-	ssl_stapling_verify on;
-	ssl_trusted_certificate {{ printf "/etc/nginx/certs/%s.chain.pem" $cert }};
-	{{ end }}
-
-	{{ if (not (or (eq $https_method "noredirect") (eq $hsts "off"))) }}
-	add_header Strict-Transport-Security "{{ trim $hsts }}" always;
-	{{ end }}
-
-	{{ if (exists (printf "/etc/nginx/vhost.d/%s" $host)) }}
-	include {{ printf "/etc/nginx/vhost.d/%s" $host }};
-	{{ else if (exists "/etc/nginx/vhost.d/default") }}
-	include /etc/nginx/vhost.d/default;
-	{{ end }}
-
-	location / {
-		{{ if eq $proto "uwsgi" }}
-		include uwsgi_params;
-		uwsgi_pass {{ trim $proto }}://{{ trim $upstream_name }};
-		{{ else if eq $proto "fastcgi" }}
-		root   {{ trim $vhost_root }};
-		include fastcgi_params;
-		fastcgi_pass {{ trim $upstream_name }};
-		{{ else if eq $proto "grpc" }}
-		grpc_pass {{ trim $proto }}://{{ trim $upstream_name }};
-		{{ else }}
-		proxy_pass {{ trim $proto }}://{{ trim $upstream_name }};
-		{{ end }}
-
-		{{ if (exists (printf "/etc/nginx/htpasswd/%s" $host)) }}
-		auth_basic	"Restricted {{ $host }}";
-		auth_basic_user_file	{{ (printf "/etc/nginx/htpasswd/%s" $host) }};
-		{{ end }}
-		{{ if (exists (printf "/etc/nginx/vhost.d/%s_location" $host)) }}
-		include {{ printf "/etc/nginx/vhost.d/%s_location" $host}};
-		{{ else if (exists "/etc/nginx/vhost.d/default_location") }}
-		include /etc/nginx/vhost.d/default_location;
-		{{ end }}
-	}
-}
-
-{{ end }}
-
-{{ if or (not $is_https) (eq $https_method "noredirect") }}
-
-server {
-	server_name {{ $host }};
-	listen {{ $external_http_port }} {{ $default_server }};
-	{{ if $enable_ipv6 }}
-	listen [::]:80 {{ $default_server }};
-	{{ end }}
-	{{ $access_log }}
-
-	{{ if eq $network_tag "internal" }}
-	# Only allow traffic from internal clients
-	include /etc/nginx/network_internal.conf;
-	{{ end }}
-
-	{{ if (exists (printf "/etc/nginx/vhost.d/%s" $host)) }}
-	include {{ printf "/etc/nginx/vhost.d/%s" $host }};
-	{{ else if (exists "/etc/nginx/vhost.d/default") }}
-	include /etc/nginx/vhost.d/default;
-	{{ end }}
-
-	location / {
-		{{ if eq $proto "uwsgi" }}
-		include uwsgi_params;
-		uwsgi_pass {{ trim $proto }}://{{ trim $upstream_name }};
-		{{ else if eq $proto "fastcgi" }}
-		root   {{ trim $vhost_root }};
-		include fastcgi_params;
-		fastcgi_pass {{ trim $upstream_name }};
-		{{ else if eq $proto "grpc" }}
-		grpc_pass {{ trim $proto }}://{{ trim $upstream_name }};
-		{{ else }}
-		proxy_pass {{ trim $proto }}://{{ trim $upstream_name }};
-		{{ end }}
-		{{ if (exists (printf "/etc/nginx/htpasswd/%s" $host)) }}
-		auth_basic	"Restricted {{ $host }}";
-		auth_basic_user_file	{{ (printf "/etc/nginx/htpasswd/%s" $host) }};
-		{{ end }}
-		{{ if (exists (printf "/etc/nginx/vhost.d/%s_location" $host)) }}
-		include {{ printf "/etc/nginx/vhost.d/%s_location" $host}};
-		{{ else if (exists "/etc/nginx/vhost.d/default_location") }}
-		include /etc/nginx/vhost.d/default_location;
-		{{ end }}
-	}
-}
-
-{{ if (and (not $is_https) (exists "/etc/nginx/certs/default.crt") (exists "/etc/nginx/certs/default.key")) }}
-server {
-	server_name {{ $host }};
-	listen {{ $external_https_port }} ssl http2 {{ $default_server }};
-	{{ if $enable_ipv6 }}
-	listen [::]:{{ $external_https_port }} ssl http2 {{ $default_server }};
-	{{ end }}
-	{{ $access_log }}
-	return 500;
-
-	ssl_certificate /etc/nginx/certs/default.crt;
-	ssl_certificate_key /etc/nginx/certs/default.key;
-}
-{{ end }}
-
-{{ end }}
-{{ end }}
+{{- end }}
